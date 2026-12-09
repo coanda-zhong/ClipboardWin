@@ -210,6 +210,29 @@ namespace ClipboardWin
                         bi.EndInit();
                         bi.Freeze();
                         result = bi;
+
+                        // Older Chrome clipboard captures saved 32-bit DIBs with Alpha=0.
+                        // Scaling via DecodePixelWidth premultiplies RGB by 0, so re-decode
+                        // at native resolution with PreservePixelFormat to recover RGB.
+                        if (IsAllZeroAlpha(bi))
+                        {
+                            fs.Position = 0;
+                            BitmapSource recovered = DecodeFullFromStream(fs);
+                            if (recovered != null)
+                            {
+                                if (recovered.PixelWidth > 520)
+                                {
+                                    double scale = 520.0 / recovered.PixelWidth;
+                                    TransformedBitmap scaled = new TransformedBitmap(recovered, new ScaleTransform(scale, scale));
+                                    scaled.Freeze();
+                                    result = scaled;
+                                }
+                                else
+                                {
+                                    result = recovered;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -219,6 +242,80 @@ namespace ClipboardWin
                 result = null;
             }
             return result;
+        }
+
+        private static BitmapSource DecodeFullFromStream(Stream fs)
+        {
+            BitmapDecoder decoder = BitmapDecoder.Create(
+                fs,
+                BitmapCreateOptions.PreservePixelFormat,
+                BitmapCacheOption.OnLoad);
+            if (decoder.Frames == null || decoder.Frames.Count == 0) return null;
+            BitmapSource frame = decoder.Frames[0];
+            BitmapSource fixedBmp = FixZeroAlpha(frame);
+            if (fixedBmp != null && fixedBmp.CanFreeze && !fixedBmp.IsFrozen) fixedBmp.Freeze();
+            return fixedBmp;
+        }
+
+        /// <summary>
+        /// Repairs 32-bit clipboard bitmaps (notably from Google Chrome) where the
+        /// unused 4th byte of CF_DIB is 0 and WPF interprets it as Alpha=0,
+        /// making the entire image render completely transparent.
+        /// </summary>
+        public static BitmapSource FixZeroAlpha(BitmapSource source)
+        {
+            if (source == null) return null;
+            System.Windows.Media.PixelFormat fmt = source.Format;
+            if (fmt != PixelFormats.Bgra32 && fmt != PixelFormats.Pbgra32) return source;
+
+            int w = source.PixelWidth;
+            int h = source.PixelHeight;
+            if (w <= 0 || h <= 0) return source;
+
+            int stride = w * 4;
+            byte[] pixels = new byte[stride * h];
+            source.CopyPixels(pixels, stride, 0);
+
+            bool hasRgb = false;
+            for (int i = 0; i < pixels.Length; i += 4)
+            {
+                if (pixels[i + 3] != 0)
+                {
+                    return source;
+                }
+                if (!hasRgb && (pixels[i] != 0 || pixels[i + 1] != 0 || pixels[i + 2] != 0))
+                {
+                    hasRgb = true;
+                }
+            }
+
+            if (!hasRgb) return source;
+
+            double dpiX = source.DpiX > 0 ? source.DpiX : 96.0;
+            double dpiY = source.DpiY > 0 ? source.DpiY : 96.0;
+            BitmapSource opaque = BitmapSource.Create(w, h, dpiX, dpiY, PixelFormats.Bgr32, null, pixels, stride);
+            opaque.Freeze();
+            return opaque;
+        }
+
+        private static bool IsAllZeroAlpha(BitmapSource source)
+        {
+            if (source == null) return false;
+            System.Windows.Media.PixelFormat fmt = source.Format;
+            if (fmt != PixelFormats.Bgra32 && fmt != PixelFormats.Pbgra32) return false;
+
+            int w = source.PixelWidth;
+            int h = source.PixelHeight;
+            if (w <= 0 || h <= 0) return false;
+
+            int stride = w * 4;
+            byte[] pixels = new byte[stride * h];
+            source.CopyPixels(pixels, stride, 0);
+            for (int i = 3; i < pixels.Length; i += 4)
+            {
+                if (pixels[i] != 0) return false;
+            }
+            return true;
         }
 
         private static void StoreThumbLocked(string path, ImageSource value)
@@ -243,13 +340,7 @@ namespace ClipboardWin
             {
                 using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
-                    BitmapImage bi = new BitmapImage();
-                    bi.BeginInit();
-                    bi.CacheOption = BitmapCacheOption.OnLoad;
-                    bi.StreamSource = fs;
-                    bi.EndInit();
-                    bi.Freeze();
-                    return bi;
+                    return DecodeFullFromStream(fs);
                 }
             }
             catch (Exception ex)

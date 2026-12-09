@@ -420,7 +420,7 @@ namespace ClipboardWin
         {
             try
             {
-                BitmapSource img = source;
+                BitmapSource img = AppIcons.FixZeroAlpha(source);
                 int max = 3000;
                 if (img.PixelWidth > max || img.PixelHeight > max)
                 {

@@ -5,7 +5,9 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dist = Join-Path $root 'dist'
 
 powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'build.ps1')
+if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed with exit code $LASTEXITCODE" }
 powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'build-installer.ps1')
+if ($LASTEXITCODE -ne 0) { throw "build-installer.ps1 failed with exit code $LASTEXITCODE" }
 
 $stage = Join-Path $dist 'portable'
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
