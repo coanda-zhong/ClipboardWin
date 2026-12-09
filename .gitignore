@@ -1,0 +1,43 @@
+# Build outputs & release packages
+dist/
+build/
+out/
+bin/
+obj/
+*.exe
+*.dll
+*.pdb
+*.zip
+*.syso
+
+# IDE & OS files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Secrets & environment
+.env
+.env.*
+*secret*
+*token*
+*credential*
+*.pem
+*.key
+
+# Runtime user data, history & logs
+*.log
+*.log.old
+*.db
+*.sqlite
+*.sqlite3
+data.json
+data.json.tmp
+data.json.bak
+history.json
+settings.json
+config.local.*

@@ -1,0 +1,19 @@
+﻿剪贴板 - 本地离线剪贴板历史管理器
+
+【便携版】
+1. 解压整个文件夹到任意位置（运行只需要 ClipboardWin.exe；README 的图片在 assets 文件夹里）。
+2. 双击 ClipboardWin.exe 即可运行，无需安装。
+3. 按 Ctrl+Shift+V / Win+V 或双击托盘图标打开面板。
+4. 数据保存在 %APPDATA%\ClipboardWin，删除程序不会删除记录。
+5. 系统要求：Windows 10 / 11（系统自带 .NET Framework 4.x）。
+
+【如果提示“Windows 已保护你的电脑”】
+点“更多信息”→“仍要运行”；或右键 ClipboardWin.exe → 属性 → 勾选“解除锁定”→ 确定。
+
+【安装版】
+运行 Setup-ClipboardWin.exe，按提示安装；会创建桌面和开始菜单快捷方式，可在“设置 → 应用”中卸载。安装版同样使用 %APPDATA%\ClipboardWin 的数据。
+
+【常见问题】
+- 热键没反应：可能被其它软件占用；右键托盘图标查看当前热键，或双击托盘打开。
+- 想固定用 Win+V：关闭 Windows 自带的“剪贴板历史记录”。
+- 面板高度：拖动面板顶部边缘调整；双击顶部恢复默认高度。
