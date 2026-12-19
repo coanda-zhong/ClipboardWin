@@ -24,7 +24,13 @@ namespace ClipboardWin
         private uint ignoreSequence;
         private uint lastSeenSequence;
         private bool settingClipboard;
-        private DataObject pendingData;
+        private List<KeyValuePair<uint, byte[]>> pendingFormats;
+        private uint cfHtml;
+        private uint cfRtf;
+        private uint cfPng;
+
+        /// <summary>Owner window handle used for Win32 OpenClipboard.</summary>
+        public IntPtr OwnerWindow = IntPtr.Zero;
 
         /// <summary>Last clipboard error, shown to the user when copying fails.</summary>
         public string LastCopyError = "";
@@ -98,6 +104,13 @@ namespace ClipboardWin
             {
                 Logger.Debug("Clipboard", "Clipboard busy on capture attempt " + attempts);
                 timer.Start();
+                return;
+            }
+            if (busy)
+            {
+                string holder = Native.DescribeClipboardOwner();
+                Logger.Error("Clipboard.Capture failed after " + attempts + " retries"
+                    + (string.IsNullOrEmpty(holder) ? "" : " (held by " + holder + ")"));
                 return;
             }
             if (!ok || item == null) return;
@@ -453,7 +466,7 @@ namespace ClipboardWin
             }
             catch (Exception ex)
             {
-                Logger.Debug("Clipboard", "BuildImage failed", ex);
+                Logger.Error("Clipboard.BuildImage", ex);
                 return null;
             }
         }
@@ -470,13 +483,20 @@ namespace ClipboardWin
             return item;
         }
 
+        private void EnsureRegisteredFormats()
+        {
+            if (cfHtml == 0) cfHtml = Native.RegisterClipboardFormat("HTML Format");
+            if (cfRtf == 0) cfRtf = Native.RegisterClipboardFormat("Rich Text Format");
+            if (cfPng == 0) cfPng = Native.RegisterClipboardFormat("PNG");
+        }
+
         /// <summary>
         /// Decodes the item once so repeated clipboard attempts do not have to
         /// re-read large images from disk.
         /// </summary>
         public bool PrepareCopy(HistoryItem item)
         {
-            pendingData = null;
+            pendingFormats = null;
             LastCopyError = "";
             if (item == null)
             {
@@ -485,7 +505,8 @@ namespace ClipboardWin
             }
             try
             {
-                DataObject data = new DataObject();
+                EnsureRegisteredFormats();
+                List<KeyValuePair<uint, byte[]>> formats = new List<KeyValuePair<uint, byte[]>>();
                 switch (item.Kind)
                 {
                     case ClipKind.Image:
@@ -500,17 +521,27 @@ namespace ClipboardWin
                             LastCopyError = "无法解码图片文件";
                             return false;
                         }
-                        data.SetImage(bmp);
+                        formats.Add(new KeyValuePair<uint, byte[]>(Native.CF_DIB, BuildDibBytes(bmp)));
+                        if (cfPng != 0)
+                        {
+                            PngBitmapEncoder png = new PngBitmapEncoder();
+                            png.Frames.Add(BitmapFrame.Create(bmp));
+                            using (MemoryStream ms = new MemoryStream())
+                            {
+                                png.Save(ms);
+                                formats.Add(new KeyValuePair<uint, byte[]>(cfPng, ms.ToArray()));
+                            }
+                        }
                         break;
                     case ClipKind.Files:
-                        StringCollection sc = new StringCollection();
+                        List<string> validFiles = new List<string>();
                         int existingCount = 0;
                         if (item.Files != null)
                         {
                             foreach (string f in item.Files)
                             {
                                 if (string.IsNullOrWhiteSpace(f)) continue;
-                                sc.Add(f);
+                                validFiles.Add(f);
                                 try
                                 {
                                     if (File.Exists(f) || Directory.Exists(f)) existingCount++;
@@ -520,7 +551,7 @@ namespace ClipboardWin
                                 }
                             }
                         }
-                        if (sc.Count == 0)
+                        if (validFiles.Count == 0)
                         {
                             LastCopyError = "文件列表为空";
                             return false;
@@ -530,18 +561,24 @@ namespace ClipboardWin
                             LastCopyError = "原文件已被移动或删除";
                             return false;
                         }
-                        data.SetFileDropList(sc);
+                        formats.Add(new KeyValuePair<uint, byte[]>(Native.CF_HDROP, BuildDropFilesBytes(validFiles)));
                         break;
                     case ClipKind.Rich:
-                        if (!string.IsNullOrEmpty(item.Html)) data.SetData(DataFormats.Html, item.Html);
-                        if (!string.IsNullOrEmpty(item.Rtf)) data.SetData(DataFormats.Rtf, item.Rtf);
-                        data.SetText(item.Text ?? "");
+                        formats.Add(new KeyValuePair<uint, byte[]>(Native.CF_UNICODETEXT, Encoding.Unicode.GetBytes((item.Text ?? "") + "\0")));
+                        if (!string.IsNullOrEmpty(item.Html) && cfHtml != 0)
+                        {
+                            formats.Add(new KeyValuePair<uint, byte[]>(cfHtml, Encoding.UTF8.GetBytes(item.Html + "\0")));
+                        }
+                        if (!string.IsNullOrEmpty(item.Rtf) && cfRtf != 0)
+                        {
+                            formats.Add(new KeyValuePair<uint, byte[]>(cfRtf, Encoding.UTF8.GetBytes(item.Rtf + "\0")));
+                        }
                         break;
                     default:
-                        data.SetText(item.Text ?? "");
+                        formats.Add(new KeyValuePair<uint, byte[]>(Native.CF_UNICODETEXT, Encoding.Unicode.GetBytes((item.Text ?? "") + "\0")));
                         break;
                 }
-                pendingData = data;
+                pendingFormats = formats;
                 return true;
             }
             catch (Exception ex)
@@ -552,13 +589,90 @@ namespace ClipboardWin
             }
         }
 
+        internal static byte[] BuildDropFilesBytes(List<string> files)
+        {
+            int charCount = 1; // trailing null terminator
+            foreach (string f in files)
+            {
+                charCount += f.Length + 1;
+            }
+            byte[] buf = new byte[20 + charCount * 2];
+            // DROPFILES: pFiles = 20, pt = (0,0), fNC = 0, fWide = 1
+            WriteInt32(buf, 0, 20);
+            WriteInt32(buf, 16, 1);
+
+            int offset = 20;
+            foreach (string f in files)
+            {
+                byte[] nameBytes = Encoding.Unicode.GetBytes(f);
+                Buffer.BlockCopy(nameBytes, 0, buf, offset, nameBytes.Length);
+                offset += nameBytes.Length + 2; // +2 leaves UTF-16 null terminator
+            }
+            return buf;
+        }
+
+        internal static byte[] BuildDibBytes(BitmapSource source)
+        {
+            bool forceOpaque = source.Format == PixelFormats.Bgr32;
+            BitmapSource bmp = source;
+            if (bmp.Format != PixelFormats.Bgra32 && bmp.Format != PixelFormats.Bgr32)
+            {
+                FormatConvertedBitmap converted = new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0);
+                converted.Freeze();
+                bmp = converted;
+            }
+
+            int w = bmp.PixelWidth;
+            int h = bmp.PixelHeight;
+            int stride = w * 4;
+            byte[] pixels = new byte[stride * h];
+            bmp.CopyPixels(pixels, stride, 0);
+            if (forceOpaque)
+            {
+                for (int i = 3; i < pixels.Length; i += 4)
+                {
+                    pixels[i] = 255;
+                }
+            }
+
+            int imageBytes = stride * h;
+            byte[] dib = new byte[40 + imageBytes];
+            WriteInt32(dib, 0, 40);          // biSize
+            WriteInt32(dib, 4, w);           // biWidth
+            WriteInt32(dib, 8, h);           // biHeight (positive = bottom-up)
+            WriteUInt16(dib, 12, 1);         // biPlanes
+            WriteUInt16(dib, 14, 32);        // biBitCount
+            WriteInt32(dib, 16, 0);          // biCompression = BI_RGB
+            WriteInt32(dib, 20, imageBytes); // biSizeImage
+
+            for (int y = 0; y < h; y++)
+            {
+                Buffer.BlockCopy(pixels, (h - 1 - y) * stride, dib, 40 + y * stride, stride);
+            }
+            return dib;
+        }
+
+        private static void WriteInt32(byte[] buf, int offset, int value)
+        {
+            buf[offset] = (byte)(value & 0xFF);
+            buf[offset + 1] = (byte)((value >> 8) & 0xFF);
+            buf[offset + 2] = (byte)((value >> 16) & 0xFF);
+            buf[offset + 3] = (byte)((value >> 24) & 0xFF);
+        }
+
+        private static void WriteUInt16(byte[] buf, int offset, ushort value)
+        {
+            buf[offset] = (byte)(value & 0xFF);
+            buf[offset + 1] = (byte)((value >> 8) & 0xFF);
+        }
+
         /// <summary>
         /// One attempt at taking the clipboard. The caller retries on a timer,
         /// so a busy clipboard never blocks the UI for long.
         /// </summary>
         public bool TrySetClipboard()
         {
-            if (pendingData == null)
+            if (pendingFormats == null)
             {
                 LastCopyError = "没有可写入的内容";
                 return false;
@@ -569,12 +683,18 @@ namespace ClipboardWin
             settingClipboard = true;
             try
             {
-                Clipboard.SetDataObject(pendingData, true);
-                uint seqNow = Native.GetClipboardSequenceNumber();
-                ignoreSequence = seqNow;
-                lastSeenSequence = seqNow;
-                LastCopyError = "";
-                return true;
+                string err;
+                bool ok = Native.WriteClipboardFormats(OwnerWindow, pendingFormats, out err);
+                if (ok)
+                {
+                    uint seqNow = Native.GetClipboardSequenceNumber();
+                    ignoreSequence = seqNow;
+                    lastSeenSequence = seqNow;
+                    LastCopyError = "";
+                    return true;
+                }
+                LastCopyError = err;
+                return false;
             }
             catch (Exception ex)
             {
@@ -596,7 +716,7 @@ namespace ClipboardWin
 
         public void EndCopy()
         {
-            pendingData = null;
+            pendingFormats = null;
         }
 
         public bool Copy(HistoryItem item)

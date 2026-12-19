@@ -14,19 +14,23 @@ namespace ClipboardWin
         public int Index { get; private set; }
         public bool IsRecentPin { get; private set; }
 
+        private readonly DateTime displayTime;
         private readonly Action<ClipCard, bool> activate;
         private readonly Action<ClipCard> copy;
+        private readonly Action<ClipCard> editNote;
         private readonly Action<ClipCard> context;
         private readonly Color accent;
         private bool selected;
 
-        public ClipCard(HistoryItem item, int index, bool isRecentPin, Action<ClipCard, bool> activate, Action<ClipCard> copy, Action<ClipCard> context)
+        public ClipCard(HistoryItem item, int index, bool isRecentPin, DateTime displayTime, Action<ClipCard, bool> activate, Action<ClipCard> copy, Action<ClipCard> editNote, Action<ClipCard> context)
         {
             Item = item;
             Index = index;
             IsRecentPin = isRecentPin;
+            this.displayTime = displayTime;
             this.activate = activate;
             this.copy = copy;
+            this.editNote = editNote;
             this.context = context;
             accent = Theme.KindColor(item.Kind);
 
@@ -108,7 +112,7 @@ namespace ClipboardWin
             {
                 left.Children.Add(kind);
             }
-            TextBlock time = Ui.Text(Theme.Ago(Item.Time), 10, Theme.BA("FFFFFF", 0.85));
+            TextBlock time = Ui.Text(Theme.Ago(displayTime), 10, Theme.BA("FFFFFF", 0.85));
             time.Margin = new Thickness(0, 3, 0, 0);
             left.Children.Add(time);
             grid.Children.Add(left);
@@ -161,18 +165,50 @@ namespace ClipboardWin
             body.Padding = new Thickness(11, 9, 11, 7);
             body.ClipToBounds = true;
             Grid.SetRow(body, 1);
-            body.Child = BuildPreview();
+
+            bool hasNote = !string.IsNullOrWhiteSpace(Item.Note);
+            if (!hasNote)
+            {
+                body.Child = BuildPreview(false);
+                return body;
+            }
+
+            Grid layout = new Grid();
+            layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            Border noteBanner = new Border();
+            noteBanner.Background = Theme.B("F4EEFC");
+            noteBanner.BorderBrush = Theme.B("E5D7FA");
+            noteBanner.BorderThickness = new Thickness(1);
+            noteBanner.CornerRadius = new CornerRadius(6);
+            noteBanner.Padding = new Thickness(7, 3, 7, 3);
+            noteBanner.Margin = new Thickness(0, 0, 0, 6);
+            noteBanner.ToolTip = Item.Note;
+
+            TextBlock noteText = Ui.Text(Item.Note, 11.2, Theme.B("6A46A8"), FontWeights.SemiBold);
+            noteText.TextTrimming = TextTrimming.CharacterEllipsis;
+            noteText.TextWrapping = TextWrapping.NoWrap;
+            noteBanner.Child = noteText;
+            layout.Children.Add(noteBanner);
+
+            UIElement preview = BuildPreview(true);
+            Grid.SetRow(preview, 1);
+            layout.Children.Add(preview);
+
+            body.Child = layout;
             return body;
         }
 
-        private UIElement BuildPreview()
+        private UIElement BuildPreview(bool compact)
         {
             switch (Item.Kind)
             {
                 case ClipKind.Image:
                     {
                         Border holder = new Border();
-                        holder.Height = 112;
+                        if (compact) holder.VerticalAlignment = VerticalAlignment.Stretch;
+                        else holder.Height = 112;
                         holder.CornerRadius = new CornerRadius(8);
                         holder.Background = Theme.B("FAFAFB");
                         holder.Padding = new Thickness(3);
@@ -231,7 +267,8 @@ namespace ClipboardWin
                 default:
                     {
                         Border holder = new Border();
-                        holder.Height = 112;
+                        if (compact) holder.VerticalAlignment = VerticalAlignment.Top;
+                        else holder.Height = 112;
                         holder.ClipToBounds = true;
                         TextBlock text = new TextBlock();
                         text.Text = Theme.Preview(Item.Text, 260);
@@ -288,6 +325,7 @@ namespace ClipboardWin
             grid.ColumnDefinitions.Add(new ColumnDefinition());
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             Border badge = new Border();
             badge.Width = 24;
@@ -314,11 +352,26 @@ namespace ClipboardWin
             Grid.SetColumn(size, 3);
             grid.Children.Add(size);
 
+            bool hasNote = !string.IsNullOrWhiteSpace(Item.Note);
+            Border editBtn = Ui.IconButton(Theme.GlyphEdit, hasNote ? "编辑备注 (F2)" : "添加备注 (F2)", delegate
+            {
+                if (this.editNote != null) this.editNote(this);
+            }, 24);
+            editBtn.Margin = new Thickness(0, 0, 1, 0);
+            if (hasNote)
+            {
+                TextBlock ebIcon = (TextBlock)editBtn.Child;
+                ebIcon.Foreground = Theme.B("8B5FD3");
+                editBtn.MouseLeave += delegate { ebIcon.Foreground = Theme.B("8B5FD3"); };
+            }
+            Grid.SetColumn(editBtn, 4);
+            grid.Children.Add(editBtn);
+
             Border copyBtn = Ui.IconButton(Theme.GlyphCopy, "复制", delegate
             {
                 if (copy != null) copy(this);
             }, 26);
-            Grid.SetColumn(copyBtn, 4);
+            Grid.SetColumn(copyBtn, 5);
             grid.Children.Add(copyBtn);
 
             footer.Child = grid;

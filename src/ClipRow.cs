@@ -17,7 +17,7 @@ namespace ClipboardWin
         private readonly Action<ClipRow, bool> activate;
         private bool selected;
 
-        public ClipRow(HistoryItem item, int index, bool isRecentPin, Action<ClipRow, bool> activate, Action<ClipRow> copy, Action<ClipRow> context)
+        public ClipRow(HistoryItem item, int index, bool isRecentPin, DateTime displayTime, Action<ClipRow, bool> activate, Action<ClipRow> copy, Action<ClipRow> editNote, Action<ClipRow> context)
         {
             Item = item;
             Index = index;
@@ -42,6 +42,7 @@ namespace ClipboardWin
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(66) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(74) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             Child = grid;
 
             Border badge = new Border();
@@ -60,6 +61,7 @@ namespace ClipboardWin
             TextBlock title = Ui.Text(PreviewText(), 12.3, Theme.B("2A2A2F"), FontWeights.Normal);
             title.TextTrimming = TextTrimming.CharacterEllipsis;
             title.TextWrapping = TextWrapping.NoWrap;
+            if (!string.IsNullOrWhiteSpace(item.Note)) title.ToolTip = item.Note;
             mid.Children.Add(title);
             string subtitleText = Theme.KindName(item.Kind);
             if (IsRecentPin) subtitleText += " · 刚用";
@@ -91,7 +93,7 @@ namespace ClipboardWin
             Grid.SetColumn(appBox, 2);
             grid.Children.Add(appBox);
 
-            TextBlock time = Ui.Text(Theme.Ago(item.Time), 10.5, Theme.TextMuted);
+            TextBlock time = Ui.Text(Theme.Ago(displayTime), 10.5, Theme.TextMuted);
             time.HorizontalAlignment = HorizontalAlignment.Right;
             Grid.SetColumn(time, 3);
             grid.Children.Add(time);
@@ -102,11 +104,26 @@ namespace ClipboardWin
             Grid.SetColumn(size, 4);
             grid.Children.Add(size);
 
+            bool hasNote = !string.IsNullOrWhiteSpace(item.Note);
+            Border editBtn = Ui.IconButton(Theme.GlyphEdit, hasNote ? "编辑备注 (F2)" : "添加备注 (F2)", delegate
+            {
+                if (editNote != null) editNote(this);
+            }, 24);
+            editBtn.Margin = new Thickness(0, 0, 2, 0);
+            if (hasNote)
+            {
+                TextBlock ebIcon = (TextBlock)editBtn.Child;
+                ebIcon.Foreground = Theme.B("8B5FD3");
+                editBtn.MouseLeave += delegate { ebIcon.Foreground = Theme.B("8B5FD3"); };
+            }
+            Grid.SetColumn(editBtn, 5);
+            grid.Children.Add(editBtn);
+
             Border copyBtn = Ui.IconButton(Theme.GlyphCopy, "复制", delegate
             {
                 if (copy != null) copy(this);
             }, 26);
-            Grid.SetColumn(copyBtn, 5);
+            Grid.SetColumn(copyBtn, 6);
             grid.Children.Add(copyBtn);
 
             MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
@@ -136,12 +153,13 @@ namespace ClipboardWin
 
         private string PreviewText()
         {
+            string prefix = string.IsNullOrWhiteSpace(Item.Note) ? "" : "【" + Item.Note + "】 ";
             switch (Item.Kind)
             {
                 case ClipKind.Files:
                     {
                         string[] files = Item.Files ?? new string[0];
-                        if (files.Length == 0) return "文件";
+                        if (files.Length == 0) return prefix + "文件";
                         System.Text.StringBuilder sb = new System.Text.StringBuilder();
                         for (int i = 0; i < files.Length && i < 3; i++)
                         {
@@ -150,12 +168,12 @@ namespace ClipboardWin
                             catch { sb.Append(files[i]); }
                         }
                         if (files.Length > 3) sb.Append("  …");
-                        return sb.ToString();
+                        return prefix + sb.ToString();
                     }
                 case ClipKind.Image:
-                    return "图片  " + Theme.Preview(Item.Text, 120);
+                    return prefix + "图片  " + Theme.Preview(Item.Text, 120);
                 default:
-                    return Theme.Preview(Item.Text, 300);
+                    return prefix + Theme.Preview(Item.Text, 300);
             }
         }
 

@@ -10,6 +10,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
@@ -27,11 +28,13 @@ namespace ClipboardWin
     internal class MainWindow : Window
     {
         private const double DefaultHeightRatio = 0.377;
+        private static readonly TimeSpan IdleResetThreshold = TimeSpan.FromMinutes(5);
 
         private struct ViewEntry
         {
             public HistoryItem Item;
             public bool IsRecentPin;
+            public DateTime DisplayTime;
         }
 
         private readonly HistoryStore store;
@@ -65,13 +68,16 @@ namespace ClipboardWin
 
         private ContextMenu mainMenu;
         private MenuItem pinMenu;
+        private MenuItem editNoteMenu;
         private MenuItem autoPasteMenu;
         private MenuItem autoStartMenu;
         private MenuItem fullScreenWidthMenu;
         private MenuItem debugLogMenu;
         private MenuItem copyMenu;
         private MenuItem pasteMenu;
+        private MenuItem saveAsMenu;
         private MenuItem deleteMenu;
+        private string lastSaveDir;
 
         private IntPtr hwnd;
         private IntPtr targetWindow;
@@ -80,6 +86,13 @@ namespace ClipboardWin
         private DispatcherTimer outsideWatch;
         private DispatcherTimer foregroundRetry;
         private int foregroundAttempts;
+        private DispatcherTimer boundsGuard;
+        private int boundsGuardAttempts;
+        private int targetPxLeft;
+        private int targetPxTop;
+        private int targetPxWidth;
+        private int targetPxHeight;
+        private bool hasTargetPx;
 
         private Border grip;
         private Canvas resizeOverlay;
@@ -118,6 +131,7 @@ namespace ClipboardWin
         private int closedSelected;
         private bool closedOnce;
         private bool closedHadQuery;
+        private DateTime closedAt = DateTime.MinValue;
         private DateTime openedAt;
 
         public Action<string> HotkeyRegistered;
@@ -420,7 +434,7 @@ namespace ClipboardWin
             left.Children.Add(statusText);
             grid.Children.Add(left);
 
-            TextBlock hints = Ui.Text("回车复制 · 方向键切换 · Ctrl+D 收藏 · Esc 关闭", 11.5, Theme.B("9A9AA3"));
+            TextBlock hints = Ui.Text("回车复制 · 方向键切换 · Ctrl+D 收藏 · F2 备注 · Esc 关闭", 11.5, Theme.B("9A9AA3"));
             hints.HorizontalAlignment = HorizontalAlignment.Right;
             hints.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(hints, 1);
@@ -515,6 +529,7 @@ namespace ClipboardWin
             }
 
             resizing = true;
+            if (boundsGuard != null) boundsGuard.Stop();
             guideTimer.Stop();
             resizeStartScreenY = System.Windows.Forms.Cursor.Position.Y / dpiScale;
             resizeStartHeight = Height;
@@ -627,6 +642,12 @@ namespace ClipboardWin
             double target = ClampHeight(h);
             Height = target;
             Top = workTop + workHeight - target;
+            if (hasTargetPx)
+            {
+                int pxH = Math.Max(1, (int)Math.Round(target * dpiScale));
+                targetPxTop = (int)Math.Round((workTop + workHeight) * dpiScale) - pxH;
+                targetPxHeight = pxH;
+            }
             ApplyCardSize();
         }
 
@@ -755,8 +776,8 @@ namespace ClipboardWin
                 itemsPanel.SetItems(view.Count, delegate(int i)
                 {
                     ViewEntry entry = view[i];
-                    if (listMode) return new ClipRow(entry.Item, i, entry.IsRecentPin, RowActivate, RowCopy, RowContext);
-                    return new ClipCard(entry.Item, i, entry.IsRecentPin, CardActivate, CardCopy, CardContext);
+                    if (listMode) return new ClipRow(entry.Item, i, entry.IsRecentPin, entry.DisplayTime, RowActivate, RowCopy, RowEditNote, RowContext);
+                    return new ClipCard(entry.Item, i, entry.IsRecentPin, entry.DisplayTime, CardActivate, CardCopy, CardEditNote, CardContext);
                 });
 
                 renderedRevision = store.Revision;
@@ -816,60 +837,84 @@ namespace ClipboardWin
             {
                 foreach (HistoryItem item in store.Items)
                 {
-                    if (Matches(item)) view.Add(new ViewEntry { Item = item, IsRecentPin = false });
+                    if (Matches(item))
+                    {
+                        view.Add(new ViewEntry { Item = item, IsRecentPin = false, DisplayTime = item.Time });
+                    }
                 }
                 return;
             }
 
+            DateTime cutoff = DateTime.Now - HistoryStore.RecentCopyTtl;
             Dictionary<string, HistoryItem> byId = new Dictionary<string, HistoryItem>(StringComparer.Ordinal);
-            foreach (HistoryItem item in store.Items) byId[item.Id] = item;
-
-            DateTime newestRecentTime = store.RecentCopied[0].CopiedAt;
-            int tailStart = 0;
-            while (tailStart < store.Items.Count && store.Items[tailStart].Time > newestRecentTime)
+            List<HistoryItem> matchedItems = new List<HistoryItem>();
+            foreach (HistoryItem item in store.Items)
             {
-                tailStart++;
+                byId[item.Id] = item;
+                if (Matches(item)) matchedItems.Add(item);
             }
 
-            HashSet<string> prefixIds = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < tailStart; i++)
-            {
-                HistoryItem item = store.Items[i];
-                prefixIds.Add(item.Id);
-                if (Matches(item)) view.Add(new ViewEntry { Item = item, IsRecentPin = false });
-            }
-
-            List<HistoryItem> tail = new List<HistoryItem>();
-            for (int i = tailStart; i < store.Items.Count; i++)
-            {
-                HistoryItem item = store.Items[i];
-                if (Matches(item)) tail.Add(item);
-            }
-
-            List<HistoryItem> shortcuts = new List<HistoryItem>();
+            List<ViewEntry> matchedRecents = new List<ViewEntry>();
             foreach (RecentCopyEntry recent in store.RecentCopied)
             {
-                if (prefixIds.Contains(recent.Id)) continue;
+                if (recent == null || recent.CopiedAt < cutoff) continue;
                 HistoryItem item;
                 if (!byId.TryGetValue(recent.Id, out item)) continue;
                 if (!Matches(item)) continue;
-                shortcuts.Add(item);
+                if (recent.CopiedAt <= item.Time) continue;
+                matchedRecents.Add(new ViewEntry
+                {
+                    Item = item,
+                    IsRecentPin = true,
+                    DisplayTime = recent.CopiedAt
+                });
             }
 
-            // Avoid rendering two identical cards immediately next to each other.
-            if (shortcuts.Count > 0 && tail.Count > 0
-                && string.Equals(shortcuts[shortcuts.Count - 1].Id, tail[0].Id, StringComparison.Ordinal))
+            if (matchedRecents.Count == 0)
             {
-                shortcuts.RemoveAt(shortcuts.Count - 1);
+                foreach (HistoryItem item in matchedItems)
+                {
+                    view.Add(new ViewEntry { Item = item, IsRecentPin = false, DisplayTime = item.Time });
+                }
+                return;
             }
 
-            foreach (HistoryItem item in shortcuts)
+            matchedRecents.Sort(delegate(ViewEntry a, ViewEntry b)
             {
-                view.Add(new ViewEntry { Item = item, IsRecentPin = true });
-            }
-            foreach (HistoryItem item in tail)
+                return b.DisplayTime.CompareTo(a.DisplayTime);
+            });
+
+            // True chronological merge-sort: each recent shortcut stays strictly at its
+            // own CopiedAt timestamp so older shortcuts never jump ahead of newer copies.
+            int itemIdx = 0;
+            int recentIdx = 0;
+            while (itemIdx < matchedItems.Count || recentIdx < matchedRecents.Count)
             {
-                view.Add(new ViewEntry { Item = item, IsRecentPin = false });
+                bool takeRecent;
+                if (itemIdx >= matchedItems.Count) takeRecent = true;
+                else if (recentIdx >= matchedRecents.Count) takeRecent = false;
+                else takeRecent = matchedRecents[recentIdx].DisplayTime >= matchedItems[itemIdx].Time;
+
+                if (takeRecent)
+                {
+                    ViewEntry rec = matchedRecents[recentIdx++];
+                    if (view.Count > 0 && string.Equals(view[view.Count - 1].Item.Id, rec.Item.Id, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    view.Add(rec);
+                }
+                else
+                {
+                    HistoryItem item = matchedItems[itemIdx++];
+                    if (view.Count > 0
+                        && view[view.Count - 1].IsRecentPin
+                        && string.Equals(view[view.Count - 1].Item.Id, item.Id, StringComparison.Ordinal))
+                    {
+                        view.RemoveAt(view.Count - 1);
+                    }
+                    view.Add(new ViewEntry { Item = item, IsRecentPin = false, DisplayTime = item.Time });
+                }
             }
         }
 
@@ -888,7 +933,7 @@ namespace ClipboardWin
             if (filter == ViewFilter.Files && item.Kind != ClipKind.Files) return false;
             if (query.Length == 0) return true;
 
-            string hay = (item.Text ?? "") + "\n" + (item.SourceName ?? "") + "\n" + Theme.KindName(item.Kind);
+            string hay = (item.Note ?? "") + "\n" + (item.Text ?? "") + "\n" + (item.SourceName ?? "") + "\n" + Theme.KindName(item.Kind);
             if (item.Files != null)
             {
                 foreach (string f in item.Files) hay += "\n" + f;
@@ -1020,6 +1065,19 @@ namespace ClipboardWin
                         e.Handled = true;
                     }
                     return;
+
+                case Key.F2:
+                    EditNoteSelected();
+                    e.Handled = true;
+                    return;
+
+                case Key.S:
+                    if (ctrl)
+                    {
+                        SaveSelectedAs();
+                        e.Handled = true;
+                    }
+                    return;
             }
 
             if (alt)
@@ -1059,6 +1117,13 @@ namespace ClipboardWin
             CopyItem(card.Item, store.AutoPaste);
         }
 
+        private void CardEditNote(ClipCard card)
+        {
+            selected = card.Index;
+            UpdateSelection();
+            EditNote(card.Item);
+        }
+
         private void CardContext(ClipCard card)
         {
             ShowItemMenu(card, card.Item);
@@ -1076,6 +1141,13 @@ namespace ClipboardWin
         private void RowCopy(ClipRow row)
         {
             CopyItem(row.Item, store.AutoPaste);
+        }
+
+        private void RowEditNote(ClipRow row)
+        {
+            selected = row.Index;
+            UpdateSelection();
+            EditNote(row.Item);
         }
 
         private void RowContext(ClipRow row)
@@ -1141,7 +1213,7 @@ namespace ClipboardWin
                 HistoryItem failed = pendingCopy;
                 string detail = clip.LastCopyError;
                 FinishCopy(null, false);
-                Logger.Debug("Copy", "PrepareCopy failed (" + failed.Kind + "): " + detail);
+                Logger.Error("Copy.PrepareCopy failed (" + failed.Kind + "): " + detail);
                 if (Notify != null)
                 {
                     Notify(string.IsNullOrEmpty(detail)
@@ -1158,12 +1230,18 @@ namespace ClipboardWin
                 return;
             }
 
+            if (pendingCopyTries == 0)
+            {
+                Logger.Debug("Copy", "TrySetClipboard busy on attempt 1: " + clip.LastCopyError);
+            }
+
             pendingCopyTries++;
-            if (pendingCopyTries > 60)
+            if (pendingCopyTries > 50)
             {
                 string detail = clip.LastCopyError;
+                int tries = pendingCopyTries;
                 FinishCopy(null, false);
-                Logger.Debug("Copy", "TrySetClipboard failed after 60 retries: " + detail);
+                Logger.Error("Copy.TrySetClipboard failed after " + tries + " retries: " + detail);
                 if (Notify != null)
                 {
                     Notify(string.IsNullOrEmpty(detail)
@@ -1176,7 +1254,7 @@ namespace ClipboardWin
             if (copyTimer == null)
             {
                 copyTimer = new DispatcherTimer();
-                copyTimer.Interval = TimeSpan.FromMilliseconds(50);
+                copyTimer.Interval = TimeSpan.FromMilliseconds(40);
                 copyTimer.Tick += delegate
                 {
                     copyTimer.Stop();
@@ -1196,20 +1274,49 @@ namespace ClipboardWin
 
             if (done != null)
             {
-                bool addedRecentSlot;
-                store.RecordInternalCopy(done.Id, out addedRecentSlot);
-                if (addedRecentSlot && closedOnce && !closedHadQuery)
+                string anchorId = null;
+                bool anchorIsRecent = false;
+                int oldAnchorIndex = -1;
+                if (closedOnce && !closedHadQuery && closedSelected >= 0 && closedSelected < view.Count)
                 {
-                    double savedOffset = listMode ? closedOffsetV : closedOffsetH;
-                    double stride = itemsPanel != null ? itemsPanel.Stride : 0;
-                    if (savedOffset >= 1.0 && stride > 0)
+                    anchorId = view[closedSelected].Item.Id;
+                    anchorIsRecent = view[closedSelected].IsRecentPin;
+                    oldAnchorIndex = closedSelected;
+                }
+
+                bool addedRecentSlot;
+                bool changed = store.RecordInternalCopy(done.Id, out addedRecentSlot);
+                if (changed && closedOnce && !closedHadQuery
+                    && store.CopyMode == CopyOrderMode.KeepAndPinTopCopy
+                    && !anchorIsRecent && !string.IsNullOrEmpty(anchorId))
+                {
+                    PopulateView();
+                    int newAnchorIndex = -1;
+                    for (int i = 0; i < view.Count; i++)
                     {
-                        if (listMode) closedOffsetV += stride;
-                        else closedOffsetH += stride;
-                        closedSelected += 1;
+                        if (!view[i].IsRecentPin && string.Equals(view[i].Item.Id, anchorId, StringComparison.Ordinal))
+                        {
+                            newAnchorIndex = i;
+                            break;
+                        }
+                    }
+                    if (newAnchorIndex >= 0)
+                    {
+                        int delta = newAnchorIndex - oldAnchorIndex;
+                        if (delta != 0)
+                        {
+                            double savedOffset = listMode ? closedOffsetV : closedOffsetH;
+                            double stride = itemsPanel != null ? itemsPanel.Stride : 0;
+                            if (savedOffset >= 1.0 && stride > 0)
+                            {
+                                if (listMode) closedOffsetV = Math.Max(0, closedOffsetV + delta * stride);
+                                else closedOffsetH = Math.Max(0, closedOffsetH + delta * stride);
+                            }
+                            closedSelected = Math.Max(0, closedSelected + delta);
+                        }
                     }
                 }
-                Logger.Debug("Copy", "Copied " + done.Kind + " (mode=" + store.CopyMode + ", addedSlot=" + addedRecentSlot + ")");
+                Logger.Debug("Copy", "Copied " + done.Kind + " (mode=" + store.CopyMode + ", changed=" + changed + ", addedSlot=" + addedRecentSlot + ")");
                 if (paste) SchedulePaste();
             }
         }
@@ -1249,6 +1356,138 @@ namespace ClipboardWin
             store.TogglePin(view[selected].Item.Id);
         }
 
+        private void EditNoteSelected()
+        {
+            if (selected < 0 || selected >= view.Count) return;
+            EditNote(view[selected].Item);
+        }
+
+        private void EditNote(HistoryItem item)
+        {
+            if (item == null) return;
+            bool hasExisting = !string.IsNullOrWhiteSpace(item.Note);
+
+            dialogOpen = true;
+            try
+            {
+                Window dlg = new Window();
+                dlg.Title = hasExisting ? "编辑备注" : "添加备注";
+                dlg.Owner = this;
+                dlg.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+                dlg.Topmost = true;
+                dlg.ResizeMode = ResizeMode.NoResize;
+                dlg.SizeToContent = SizeToContent.Height;
+                dlg.Width = 390;
+                dlg.ShowInTaskbar = false;
+                dlg.Background = Brushes.White;
+                dlg.FontFamily = Theme.UiFont;
+
+                StackPanel root = new StackPanel();
+                root.Margin = new Thickness(18, 14, 18, 16);
+
+                string snippet = Theme.Preview(item.Text, 60);
+                if (string.IsNullOrEmpty(snippet)) snippet = Theme.KindName(item.Kind);
+                TextBlock preview = Ui.Text(snippet, 11.5, Theme.TextSecondary);
+                preview.TextTrimming = TextTrimming.CharacterEllipsis;
+                preview.TextWrapping = TextWrapping.NoWrap;
+                preview.Margin = new Thickness(0, 0, 0, 10);
+                root.Children.Add(preview);
+
+                TextBox box = new TextBox();
+                box.MaxLength = 120;
+                box.Text = item.Note ?? "";
+                box.FontSize = 13;
+                box.Padding = new Thickness(8, 6, 8, 6);
+                box.BorderBrush = Theme.B("D5D5DE");
+                box.BorderThickness = new Thickness(1);
+                box.SelectionBrush = Theme.BA("8B5FD3", 0.3);
+                root.Children.Add(box);
+
+                TextBlock hint = Ui.Text("保存非空备注会自动收藏该项；清空保存可移除备注", 10.5, Theme.TextMuted);
+                hint.Margin = new Thickness(0, 6, 0, 14);
+                root.Children.Add(hint);
+
+                Grid btnRow = new Grid();
+                btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                btnRow.ColumnDefinitions.Add(new ColumnDefinition());
+                btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                if (hasExisting)
+                {
+                    Button clearBtn = new Button();
+                    clearBtn.Content = "清除";
+                    clearBtn.Padding = new Thickness(12, 5, 12, 5);
+                    clearBtn.Background = Brushes.White;
+                    clearBtn.Foreground = Theme.B("666670");
+                    clearBtn.BorderBrush = Theme.B("DCDCE4");
+                    clearBtn.Cursor = Cursors.Hand;
+                    clearBtn.Click += delegate
+                    {
+                        box.Text = "";
+                        dlg.DialogResult = true;
+                    };
+                    Grid.SetColumn(clearBtn, 0);
+                    btnRow.Children.Add(clearBtn);
+                }
+
+                Button cancelBtn = new Button();
+                cancelBtn.Content = "取消";
+                cancelBtn.IsCancel = true;
+                cancelBtn.Padding = new Thickness(14, 5, 14, 5);
+                cancelBtn.Margin = new Thickness(0, 0, 8, 0);
+                cancelBtn.Background = Brushes.White;
+                cancelBtn.Foreground = Theme.B("44444C");
+                cancelBtn.BorderBrush = Theme.B("DCDCE4");
+                cancelBtn.Cursor = Cursors.Hand;
+                Grid.SetColumn(cancelBtn, 2);
+                btnRow.Children.Add(cancelBtn);
+
+                Button saveBtn = new Button();
+                saveBtn.Content = "保存";
+                saveBtn.IsDefault = true;
+                saveBtn.Padding = new Thickness(16, 5, 16, 5);
+                saveBtn.Background = Theme.B("8B5FD3");
+                saveBtn.Foreground = Brushes.White;
+                saveBtn.BorderThickness = new Thickness(0);
+                saveBtn.FontWeight = FontWeights.SemiBold;
+                saveBtn.Cursor = Cursors.Hand;
+                saveBtn.Click += delegate
+                {
+                    dlg.DialogResult = true;
+                };
+                Grid.SetColumn(saveBtn, 3);
+                btnRow.Children.Add(saveBtn);
+
+                root.Children.Add(btnRow);
+                dlg.Content = root;
+
+                dlg.ContentRendered += delegate
+                {
+                    box.Focus();
+                    box.SelectAll();
+                };
+
+                bool? ok = dlg.ShowDialog();
+                if (ok == true)
+                {
+                    store.SetNote(item.Id, box.Text);
+                }
+            }
+            finally
+            {
+                openedAt = DateTime.UtcNow;
+                dialogOpen = false;
+            }
+
+            if (IsVisible)
+            {
+                Activate();
+                Native.BringTopmost(hwnd);
+                search.Focus();
+            }
+        }
+
         private void BuildMenu()
         {
             mainMenu = new ContextMenu();
@@ -1258,8 +1497,12 @@ namespace ClipboardWin
             mainMenu.Items.Add(copyMenu);
             pasteMenu = MakeMenuItem("复制并粘贴", "Shift+Enter", delegate { CopySelected(true); });
             mainMenu.Items.Add(pasteMenu);
+            saveAsMenu = MakeMenuItem("另存为...", "Ctrl+S", delegate { SaveSelectedAs(); });
+            mainMenu.Items.Add(saveAsMenu);
             pinMenu = MakeMenuItem("收藏", "Ctrl+D", delegate { TogglePinSelected(); });
             mainMenu.Items.Add(pinMenu);
+            editNoteMenu = MakeMenuItem("编辑备注", "F2", delegate { EditNoteSelected(); });
+            mainMenu.Items.Add(editNoteMenu);
             deleteMenu = MakeMenuItem("删除", "Delete", delegate { DeleteSelected(); });
             mainMenu.Items.Add(deleteMenu);
             mainMenu.Items.Add(new Separator());
@@ -1303,9 +1546,9 @@ namespace ClipboardWin
                 store.FullScreenWidth = fullScreenWidthMenu.IsChecked;
                 store.SaveSoon();
                 PositionWindow();
+                if (IsVisible) EnforceWindowBounds(true);
                 UpdateLayout();
                 SyncViewport();
-                if (IsVisible) Native.BringTopmost(hwnd);
             };
             mainMenu.Items.Add(fullScreenWidthMenu);
 
@@ -1425,9 +1668,12 @@ namespace ClipboardWin
             bool has = selected >= 0 && selected < view.Count;
             copyMenu.IsEnabled = has;
             pasteMenu.IsEnabled = has;
+            saveAsMenu.IsEnabled = has;
             pinMenu.IsEnabled = has;
+            editNoteMenu.IsEnabled = has;
             deleteMenu.IsEnabled = has;
             pinMenu.Header = has && view[selected].Item.Pinned ? "取消收藏" : "收藏";
+            editNoteMenu.Header = has && !string.IsNullOrWhiteSpace(view[selected].Item.Note) ? "编辑备注" : "添加备注";
             autoPasteMenu.IsChecked = store.AutoPaste;
             autoStartMenu.IsChecked = IsAutoStartEnabled();
             fullScreenWidthMenu.IsChecked = store.FullScreenWidth;
@@ -1448,9 +1694,15 @@ namespace ClipboardWin
             StyleMenu(menu);
             menu.Items.Add(MakeMenuItem("复制", "Enter", delegate { CopyItem(item, store.AutoPaste); }));
             menu.Items.Add(MakeMenuItem("复制并粘贴", "Shift+Enter", delegate { CopyItem(item, true); }));
+            menu.Items.Add(MakeMenuItem("另存为...", "Ctrl+S", delegate { SaveItemAs(item); }));
+            if (item.Kind == ClipKind.Files)
+            {
+                menu.Items.Add(MakeMenuItem("打开所在位置", "", delegate { RevealItemFiles(item); }));
+            }
             menu.Items.Add(new Separator());
             menu.Items.Add(MakeMenuItem("移到最前", "", delegate { store.MoveItemToTop(item.Id); }));
             menu.Items.Add(MakeMenuItem(item.Pinned ? "取消收藏" : "收藏", "Ctrl+D", delegate { store.TogglePin(item.Id); }));
+            menu.Items.Add(MakeMenuItem(string.IsNullOrWhiteSpace(item.Note) ? "添加备注" : "编辑备注", "F2", delegate { EditNote(item); }));
             menu.Items.Add(MakeMenuItem("删除", "Delete", delegate { store.Remove(item.Id); }));
             menu.PlacementTarget = anchor;
             menu.Placement = PlacementMode.MousePoint;
@@ -1558,6 +1810,17 @@ namespace ClipboardWin
             targetWindow = Native.GetForegroundWindow();
             if (!hotkeysDone) EnsureSourceReady();
             PositionWindow();
+
+            bool idleReset = closedOnce && closedAt != DateTime.MinValue
+                && (DateTime.UtcNow - closedAt) >= IdleResetThreshold;
+            if (idleReset)
+            {
+                filter = ViewFilter.All;
+                query = "";
+                if (search.Text.Length > 0) search.Text = "";
+                Logger.Debug("Window", "Idle timeout reached; reset view to All #1");
+            }
+
             UpdatePills();
             ResetClickTracking();
 
@@ -1568,6 +1831,7 @@ namespace ClipboardWin
 
             bool hasNew = !closedOnce
                 || closedHadQuery
+                || idleReset
                 || store.ExternalCaptureRevision != closedExternalRevision;
 
             // Rebuild only when the data/filter changed; otherwise the existing
@@ -1601,13 +1865,15 @@ namespace ClipboardWin
             UpdateLayout();
             openedAt = DateTime.UtcNow;
             Show();
+            EnforceWindowBounds(false);
             Activate();
-            Native.BringTopmost(hwnd);
             Native.ForceForeground(hwnd);
+            EnforceWindowBounds(true);
             search.Focus();
             search.SelectAll();
             StartOutsideWatch();
             StartForegroundRetry();
+            StartBoundsGuard();
         }
 
         private void StartOutsideWatch()
@@ -1674,12 +1940,68 @@ namespace ClipboardWin
                         return;
                     }
                     Native.ForceForeground(hwnd);
+                    EnforceWindowBounds(true);
                     search.Focus();
                 };
             }
             foregroundAttempts = 0;
             foregroundRetry.Stop();
             foregroundRetry.Start();
+        }
+
+        private void EnforceWindowBounds(bool noActivate)
+        {
+            if (hwnd == IntPtr.Zero || !hasTargetPx) return;
+            Native.SetWindowBoundsTopmost(hwnd, targetPxLeft, targetPxTop, targetPxWidth, targetPxHeight, noActivate);
+        }
+
+        private void StartBoundsGuard()
+        {
+            if (boundsGuard == null)
+            {
+                boundsGuard = new DispatcherTimer();
+                boundsGuard.Interval = TimeSpan.FromMilliseconds(70);
+                boundsGuard.Tick += delegate
+                {
+                    boundsGuardAttempts++;
+                    if (!IsVisible || resizing || menuOpen || dialogOpen || boundsGuardAttempts > 3)
+                    {
+                        boundsGuard.Stop();
+                        return;
+                    }
+                    if (hwnd == IntPtr.Zero || !hasTargetPx) return;
+
+                    Native.RECT actual;
+                    if (Native.GetWindowRect(hwnd, out actual))
+                    {
+                        int actualW = actual.Right - actual.Left;
+                        int actualH = actual.Bottom - actual.Top;
+                        bool drifted = Math.Abs(actual.Left - targetPxLeft) > 2
+                            || Math.Abs(actualW - targetPxWidth) > 2
+                            || Math.Abs(actual.Top - targetPxTop) > 2
+                            || Math.Abs(actualH - targetPxHeight) > 2;
+                        if (drifted)
+                        {
+                            Logger.Debug("Window", "Post-show bounds drift actual=("
+                                + actual.Left + "," + actual.Top + "," + actualW + "x" + actualH
+                                + ") expected=(" + targetPxLeft + "," + targetPxTop + "," + targetPxWidth + "x" + targetPxHeight + ")");
+                            PositionWindow();
+                            EnforceWindowBounds(true);
+                            UpdateLayout();
+                            SyncViewport();
+                            return;
+                        }
+                    }
+
+                    if (store != null && store.FullScreenWidth)
+                    {
+                        Native.BringTopmost(hwnd);
+                    }
+                };
+            }
+            boundsGuardAttempts = 0;
+            boundsGuard.Stop();
+            boundsGuard.Start();
         }
 
         private void EnsureSourceReady()
@@ -1740,6 +2062,7 @@ namespace ClipboardWin
             if (!IsVisible) return;
             StopOutsideWatch();
             if (foregroundRetry != null) foregroundRetry.Stop();
+            if (boundsGuard != null) boundsGuard.Stop();
             ResetClickTracking();
 
             // Remember where the user was. On the next open the panel returns to
@@ -1749,6 +2072,7 @@ namespace ClipboardWin
             closedOffsetV = scroll.VerticalOffset;
             closedSelected = selected;
             closedHadQuery = query.Length > 0;
+            closedAt = DateTime.UtcNow;
             closedOnce = true;
 
             Hide();
@@ -1787,6 +2111,7 @@ namespace ClipboardWin
         {
             if (handle == IntPtr.Zero || hwnd == handle) return;
             hwnd = handle;
+            clip.OwnerWindow = hwnd;
             hwndSource = HwndSource.FromHwnd(handle);
             if (hwndSource != null) hwndSource.AddHook(WndProc);
             Native.AddClipboardFormatListener(hwnd);
@@ -1832,44 +2157,77 @@ namespace ClipboardWin
                 ShowPanel();
                 handled = true;
             }
+            else if (msg == Native.WM_DISPLAYCHANGE || msg == Native.WM_SETTINGCHANGE)
+            {
+                if (IsVisible && !resizing)
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (IsVisible && !resizing)
+                        {
+                            PositionWindow();
+                            EnforceWindowBounds(true);
+                            UpdateLayout();
+                            SyncViewport();
+                        }
+                    }));
+                }
+            }
             return IntPtr.Zero;
         }
 
         private void PositionWindow()
         {
-            dpiScale = 1.0;
+            dpiScale = 0;
             PresentationSource source = PresentationSource.FromVisual(this) ?? hwndSource;
             if (source != null && source.CompositionTarget != null)
             {
                 dpiScale = source.CompositionTarget.TransformToDevice.M11;
-                if (dpiScale <= 0) dpiScale = 1.0;
             }
+            if (dpiScale <= 0) dpiScale = Native.GetSystemDpiScale();
+            if (dpiScale <= 0) dpiScale = 1.0;
 
+            bool fullWidth = store != null && store.FullScreenWidth;
             double left, top, width, height;
-            Rect wa = SystemParameters.WorkArea;
-            left = wa.Left;
-            top = wa.Top;
-            width = wa.Width;
-            height = wa.Height;
+            int pxLeft = 0, pxWidth = 0, pxWorkBottom = 0;
+            bool gotPx = false;
 
-            try
+            Native.RECT monRect;
+            Native.RECT workRect;
+            if (Native.GetCursorMonitorBounds(out monRect, out workRect))
             {
-                System.Windows.Forms.Screen screen = System.Windows.Forms.Screen.FromPoint(System.Windows.Forms.Cursor.Position);
-                if (store != null && store.FullScreenWidth)
-                {
-                    left = screen.Bounds.Left / dpiScale;
-                    width = screen.Bounds.Width / dpiScale;
-                }
-                else
-                {
-                    left = screen.WorkingArea.Left / dpiScale;
-                    width = screen.WorkingArea.Width / dpiScale;
-                }
-                top = screen.WorkingArea.Top / dpiScale;
-                height = (screen.WorkingArea.Bottom - screen.WorkingArea.Top) / dpiScale;
+                pxLeft = fullWidth ? monRect.Left : workRect.Left;
+                int pxRight = fullWidth ? monRect.Right : workRect.Right;
+                pxWidth = pxRight - pxLeft;
+                pxWorkBottom = workRect.Bottom;
+                left = pxLeft / dpiScale;
+                top = workRect.Top / dpiScale;
+                width = pxWidth / dpiScale;
+                height = (workRect.Bottom - workRect.Top) / dpiScale;
+                gotPx = pxWidth > 0 && height > 0;
             }
-            catch
+            else
             {
+                Rect wa = SystemParameters.WorkArea;
+                left = wa.Left;
+                top = wa.Top;
+                width = wa.Width;
+                height = wa.Height;
+                try
+                {
+                    System.Windows.Forms.Screen screen = System.Windows.Forms.Screen.FromPoint(System.Windows.Forms.Cursor.Position);
+                    pxLeft = fullWidth ? screen.Bounds.Left : screen.WorkingArea.Left;
+                    pxWidth = fullWidth ? screen.Bounds.Width : screen.WorkingArea.Width;
+                    pxWorkBottom = screen.WorkingArea.Bottom;
+                    left = pxLeft / dpiScale;
+                    top = screen.WorkingArea.Top / dpiScale;
+                    width = pxWidth / dpiScale;
+                    height = (screen.WorkingArea.Bottom - screen.WorkingArea.Top) / dpiScale;
+                    gotPx = pxWidth > 0 && height > 0;
+                }
+                catch
+                {
+                }
             }
 
             workLeft = left;
@@ -1885,10 +2243,31 @@ namespace ClipboardWin
                 target = ClampHeight(store.PanelRatio * height);
             }
 
-            Width = width;
-            Height = target;
-            Left = left;
-            Top = top + height - target;
+            if (gotPx)
+            {
+                int pxHeight = Math.Max(1, (int)Math.Round(target * dpiScale));
+                int pxTop = pxWorkBottom - pxHeight;
+                targetPxLeft = pxLeft;
+                targetPxTop = pxTop;
+                targetPxWidth = pxWidth;
+                targetPxHeight = pxHeight;
+                hasTargetPx = true;
+
+                Width = width;
+                Height = target;
+                Left = left;
+                Top = pxTop / dpiScale;
+                Logger.Debug("Window", "PositionWindow dpi=" + dpiScale + " full=" + fullWidth
+                    + " px=(" + pxLeft + "," + pxTop + "," + pxWidth + "x" + pxHeight + ")");
+            }
+            else
+            {
+                hasTargetPx = false;
+                Width = width;
+                Height = target;
+                Left = left;
+                Top = top + height - target;
+            }
             ApplyCardSize();
         }
 
@@ -1934,6 +2313,345 @@ namespace ClipboardWin
             catch
             {
                 return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ClipboardWin.exe");
+            }
+        }
+
+        private void SaveSelectedAs()
+        {
+            if (selected < 0 || selected >= view.Count) return;
+            SaveItemAs(view[selected].Item);
+        }
+
+        private void SaveItemAs(HistoryItem item)
+        {
+            if (item == null) return;
+
+            dialogOpen = true;
+            try
+            {
+                switch (item.Kind)
+                {
+                    case ClipKind.Image:
+                        SaveImageAs(item);
+                        break;
+                    case ClipKind.Files:
+                        SaveFilesAs(item);
+                        break;
+                    default:
+                        SaveTextAs(item);
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("SaveAs", ex);
+                MessageBox.Show(this, "另存为失败：" + ex.Message, "剪贴板", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                openedAt = DateTime.UtcNow;
+                dialogOpen = false;
+            }
+
+            if (IsVisible)
+            {
+                Activate();
+                Native.BringTopmost(hwnd);
+                search.Focus();
+            }
+        }
+
+        private string InitialSaveDir()
+        {
+            if (!string.IsNullOrEmpty(lastSaveDir) && Directory.Exists(lastSaveDir))
+            {
+                return lastSaveDir;
+            }
+            return Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        }
+
+        private static string BuildDefaultFileName(HistoryItem item, string ext)
+        {
+            string baseName = null;
+            if (!string.IsNullOrWhiteSpace(item.Note))
+            {
+                char[] invalid = Path.GetInvalidFileNameChars();
+                StringBuilder sb = new StringBuilder(item.Note.Length);
+                foreach (char ch in item.Note.Trim())
+                {
+                    bool bad = false;
+                    for (int i = 0; i < invalid.Length; i++)
+                    {
+                        if (ch == invalid[i])
+                        {
+                            bad = true;
+                            break;
+                        }
+                    }
+                    sb.Append(bad ? '_' : ch);
+                }
+                baseName = sb.ToString().Trim();
+                if (baseName.Length > 60) baseName = baseName.Substring(0, 60).Trim();
+            }
+            if (string.IsNullOrEmpty(baseName))
+            {
+                baseName = "clipboard_" + item.Time.ToString("yyyyMMdd_HHmmss");
+            }
+            return baseName + (ext ?? "");
+        }
+
+        private void SaveImageAs(HistoryItem item)
+        {
+            if (string.IsNullOrEmpty(item.ImagePath) || !File.Exists(item.ImagePath))
+            {
+                Logger.Error("SaveAs.Image missing file: " + (item.ImagePath ?? ""));
+                if (Notify != null) Notify("保存失败：图片文件已丢失");
+                return;
+            }
+
+            SaveFileDialog dlg = new SaveFileDialog();
+            dlg.Title = "图片另存为";
+            dlg.InitialDirectory = InitialSaveDir();
+            dlg.FileName = BuildDefaultFileName(item, ".png");
+            dlg.DefaultExt = ".png";
+            dlg.Filter = "PNG 图片 (*.png)|*.png|JPEG 图片 (*.jpg;*.jpeg)|*.jpg;*.jpeg|BMP 图片 (*.bmp)|*.bmp";
+            if (dlg.ShowDialog(this) != true) return;
+
+            BitmapSource bmp = AppIcons.LoadFull(item.ImagePath);
+            if (bmp == null) throw new IOException("无法读取图片文件");
+
+            string ext = (Path.GetExtension(dlg.FileName) ?? "").ToLowerInvariant();
+            BitmapEncoder encoder;
+            if (ext == ".jpg" || ext == ".jpeg")
+            {
+                if (bmp.Format == PixelFormats.Bgra32 || bmp.Format == PixelFormats.Pbgra32)
+                {
+                    bmp = FlattenWhiteBackground(bmp);
+                }
+                JpegBitmapEncoder jpg = new JpegBitmapEncoder();
+                jpg.QualityLevel = 95;
+                encoder = jpg;
+            }
+            else if (ext == ".bmp")
+            {
+                encoder = new BmpBitmapEncoder();
+            }
+            else
+            {
+                encoder = new PngBitmapEncoder();
+            }
+
+            encoder.Frames.Add(BitmapFrame.Create(bmp));
+            using (FileStream fs = new FileStream(dlg.FileName, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                encoder.Save(fs);
+            }
+
+            lastSaveDir = Path.GetDirectoryName(dlg.FileName);
+            if (Notify != null) Notify("已保存：" + Path.GetFileName(dlg.FileName));
+        }
+
+        private static BitmapSource FlattenWhiteBackground(BitmapSource source)
+        {
+            int w = source.PixelWidth;
+            int h = source.PixelHeight;
+            DrawingVisual dv = new DrawingVisual();
+            using (DrawingContext dc = dv.RenderOpen())
+            {
+                dc.DrawRectangle(Brushes.White, null, new Rect(0, 0, w, h));
+                dc.DrawImage(source, new Rect(0, 0, w, h));
+            }
+            RenderTargetBitmap rtb = new RenderTargetBitmap(w, h, 96.0, 96.0, PixelFormats.Pbgra32);
+            rtb.Render(dv);
+            rtb.Freeze();
+            return rtb;
+        }
+
+        private void SaveFilesAs(HistoryItem item)
+        {
+            List<string> existing = new List<string>();
+            if (item.Files != null)
+            {
+                foreach (string f in item.Files)
+                {
+                    if (string.IsNullOrWhiteSpace(f)) continue;
+                    try
+                    {
+                        if (File.Exists(f) || Directory.Exists(f)) existing.Add(f);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            if (existing.Count == 0)
+            {
+                Logger.Error("SaveAs.Files missing source files");
+                if (Notify != null) Notify("保存失败：原文件已被移动或删除");
+                return;
+            }
+
+            if (existing.Count == 1 && File.Exists(existing[0]))
+            {
+                string src = existing[0];
+                string ext = Path.GetExtension(src) ?? "";
+                SaveFileDialog dlg = new SaveFileDialog();
+                dlg.Title = "文件另存为";
+                dlg.InitialDirectory = InitialSaveDir();
+                dlg.FileName = Path.GetFileName(src);
+                dlg.DefaultExt = ext;
+                dlg.Filter = string.IsNullOrEmpty(ext)
+                    ? "所有文件 (*.*)|*.*"
+                    : ext.TrimStart('.').ToUpperInvariant() + " 文件 (*" + ext + ")|*" + ext + "|所有文件 (*.*)|*.*";
+                if (dlg.ShowDialog(this) != true) return;
+
+                if (string.Equals(Path.GetFullPath(src), Path.GetFullPath(dlg.FileName), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (Notify != null) Notify("目标路径与原文件相同");
+                    return;
+                }
+
+                File.Copy(src, dlg.FileName, true);
+                lastSaveDir = Path.GetDirectoryName(dlg.FileName);
+                if (Notify != null) Notify("已保存：" + Path.GetFileName(dlg.FileName));
+                return;
+            }
+
+            using (System.Windows.Forms.FolderBrowserDialog fbd = new System.Windows.Forms.FolderBrowserDialog())
+            {
+                fbd.Description = "选择要另存到的目标文件夹";
+                fbd.ShowNewFolderButton = true;
+                fbd.SelectedPath = InitialSaveDir();
+                if (fbd.ShowDialog(new HwndOwner(hwnd)) != System.Windows.Forms.DialogResult.OK
+                    || string.IsNullOrWhiteSpace(fbd.SelectedPath))
+                {
+                    return;
+                }
+
+                string targetDir = fbd.SelectedPath;
+                int copied = 0;
+                foreach (string src in existing)
+                {
+                    string name = Path.GetFileName(src.TrimEnd('\\', '/'));
+                    if (string.IsNullOrEmpty(name)) continue;
+                    string dest = Path.Combine(targetDir, name);
+
+                    if (File.Exists(src))
+                    {
+                        if (!string.Equals(Path.GetFullPath(src), Path.GetFullPath(dest), StringComparison.OrdinalIgnoreCase))
+                        {
+                            File.Copy(src, dest, true);
+                        }
+                        copied++;
+                    }
+                    else if (Directory.Exists(src))
+                    {
+                        CopyDirectory(src, dest);
+                        copied++;
+                    }
+                }
+
+                lastSaveDir = targetDir;
+                if (Notify != null) Notify("已保存 " + copied + " 项到 " + Path.GetFileName(targetDir.TrimEnd('\\', '/')));
+            }
+        }
+
+        private static void CopyDirectory(string sourceDir, string destDir)
+        {
+            string sourceFull = Path.GetFullPath(sourceDir).TrimEnd('\\', '/');
+            string destFull = Path.GetFullPath(destDir).TrimEnd('\\', '/');
+            if (string.Equals(sourceFull, destFull, StringComparison.OrdinalIgnoreCase)) return;
+            if (destFull.StartsWith(sourceFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("不能将文件夹复制到其自身或子目录中");
+            }
+
+            Directory.CreateDirectory(destFull);
+            foreach (string file in Directory.GetFiles(sourceFull))
+            {
+                string destFile = Path.Combine(destFull, Path.GetFileName(file));
+                File.Copy(file, destFile, true);
+            }
+            foreach (string subDir in Directory.GetDirectories(sourceFull))
+            {
+                string destSub = Path.Combine(destFull, Path.GetFileName(subDir));
+                CopyDirectory(subDir, destSub);
+            }
+        }
+
+        private void SaveTextAs(HistoryItem item)
+        {
+            bool hasHtml = item.Kind == ClipKind.Rich && !string.IsNullOrEmpty(item.Html);
+            SaveFileDialog dlg = new SaveFileDialog();
+            dlg.Title = "文本另存为";
+            dlg.InitialDirectory = InitialSaveDir();
+            dlg.FileName = BuildDefaultFileName(item, ".txt");
+            dlg.DefaultExt = ".txt";
+            dlg.Filter = hasHtml
+                ? "文本文件 (*.txt)|*.txt|HTML 文件 (*.html)|*.html|所有文件 (*.*)|*.*"
+                : "文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*";
+            if (dlg.ShowDialog(this) != true) return;
+
+            string ext = (Path.GetExtension(dlg.FileName) ?? "").ToLowerInvariant();
+            string content = (hasHtml && (ext == ".html" || ext == ".htm"))
+                ? item.Html
+                : (item.Text ?? "");
+            File.WriteAllText(dlg.FileName, content, new UTF8Encoding(false));
+
+            lastSaveDir = Path.GetDirectoryName(dlg.FileName);
+            if (Notify != null) Notify("已保存：" + Path.GetFileName(dlg.FileName));
+        }
+
+        private void RevealItemFiles(HistoryItem item)
+        {
+            if (item == null || item.Files == null) return;
+            string found = null;
+            foreach (string f in item.Files)
+            {
+                if (string.IsNullOrWhiteSpace(f)) continue;
+                try
+                {
+                    if (File.Exists(f) || Directory.Exists(f))
+                    {
+                        found = f;
+                        break;
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            if (found != null)
+            {
+                try
+                {
+                    Process.Start("explorer.exe", "/select,\"" + found + "\"");
+                }
+                catch (Exception ex)
+                {
+                    Logger.Debug("SaveAs", "RevealItemFiles failed", ex);
+                }
+            }
+            else if (Notify != null)
+            {
+                Notify("原文件已被移动或删除");
+            }
+        }
+
+        private sealed class HwndOwner : System.Windows.Forms.IWin32Window
+        {
+            private readonly IntPtr handle;
+
+            public HwndOwner(IntPtr handle)
+            {
+                this.handle = handle;
+            }
+
+            public IntPtr Handle
+            {
+                get { return handle; }
             }
         }
     }

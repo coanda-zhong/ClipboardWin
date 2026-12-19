@@ -11,6 +11,7 @@ namespace ClipboardWin
     public class HistoryStore
     {
         public const int MaxRecentCopied = 10;
+        public static readonly TimeSpan RecentCopyTtl = TimeSpan.FromHours(2);
 
         public readonly List<HistoryItem> Items = new List<HistoryItem>();
         public readonly List<RecentCopyEntry> RecentCopied = new List<RecentCopyEntry>();
@@ -131,6 +132,7 @@ namespace ClipboardWin
                     RecentCopied.Add(new RecentCopyEntry { Id = sr.Id, CopiedAt = t });
                     if (RecentCopied.Count >= MaxRecentCopied) break;
                 }
+                PruneRecent();
             }
         }
 
@@ -329,7 +331,8 @@ namespace ClipboardWin
 
             // CopyOrderMode.KeepAndPinTopCopy:
             // Keep the original history position untouched and place a lightweight shortcut at the front.
-            if (index == 0 && RecentCopied.Count == 0)
+            PruneRecent();
+            if (index == 0 && (RecentCopied.Count == 0 || Items[0].Time >= RecentCopied[0].CopiedAt))
             {
                 return false;
             }
@@ -338,8 +341,14 @@ namespace ClipboardWin
             DateTime now = DateTime.Now;
             if (recentIndex == 0)
             {
+                bool behindNewerExternal = Items.Count > 0 && Items[0].Time > RecentCopied[0].CopiedAt;
                 RecentCopied[0].CopiedAt = now;
                 SaveSoon();
+                if (behindNewerExternal)
+                {
+                    RaiseChanged();
+                    return true;
+                }
                 return false;
             }
 
@@ -425,6 +434,32 @@ namespace ClipboardWin
             return false;
         }
 
+        public bool SetNote(string id, string note)
+        {
+            if (string.IsNullOrEmpty(id)) return false;
+            string cleaned = string.IsNullOrWhiteSpace(note) ? null : note.Trim();
+            foreach (HistoryItem item in Items)
+            {
+                if (string.Equals(item.Id, id, StringComparison.Ordinal))
+                {
+                    bool shouldPin = !string.IsNullOrEmpty(cleaned) && !item.Pinned;
+                    if (string.Equals(item.Note, cleaned, StringComparison.Ordinal) && !shouldPin)
+                    {
+                        return false;
+                    }
+                    item.Note = cleaned;
+                    if (!string.IsNullOrEmpty(cleaned))
+                    {
+                        item.Pinned = true;
+                    }
+                    SaveSoon();
+                    RaiseChanged();
+                    return true;
+                }
+            }
+            return false;
+        }
+
         public void ClearAll()
         {
             foreach (HistoryItem item in Items) DeleteImage(item.ImagePath);
@@ -478,11 +513,12 @@ namespace ClipboardWin
         private void PruneRecent()
         {
             if (RecentCopied.Count == 0) return;
+            DateTime cutoff = DateTime.Now - RecentCopyTtl;
             HashSet<string> ids = new HashSet<string>(StringComparer.Ordinal);
             foreach (HistoryItem item in Items) ids.Add(item.Id);
             for (int i = RecentCopied.Count - 1; i >= 0; i--)
             {
-                if (!ids.Contains(RecentCopied[i].Id))
+                if (!ids.Contains(RecentCopied[i].Id) || RecentCopied[i].CopiedAt < cutoff)
                 {
                     RecentCopied.RemoveAt(i);
                 }

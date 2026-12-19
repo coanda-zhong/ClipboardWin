@@ -20,6 +20,7 @@ namespace ClipboardWin
         public const string GlyphDoc = "\uE7C3";
         public const string GlyphImage = "\uEB9F";
         public const string GlyphPin = "\uE840";
+        public const string GlyphEdit = "\uE70F";
         public const string GlyphClipboard = "\uE77F";
 
         public static readonly Brush WindowBg = B("FFFFFF");

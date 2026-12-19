@@ -46,6 +46,7 @@ namespace ClipboardWin
         public long Size { get; set; }
         public int CharCount { get; set; }
         public string Hash { get; set; }
+        public string Note { get; set; }
     }
 
     public class StoreFile
@@ -76,6 +77,7 @@ namespace ClipboardWin
         public long Size { get; set; }
         public int CharCount { get; set; }
         public string Hash { get; set; }
+        public string Note { get; set; }
 
         public static StoredItem From(HistoryItem item)
         {
@@ -94,6 +96,7 @@ namespace ClipboardWin
             s.Size = item.Size;
             s.CharCount = item.CharCount;
             s.Hash = item.Hash;
+            s.Note = item.Note;
             return s;
         }
 
@@ -119,6 +122,7 @@ namespace ClipboardWin
             item.Size = Size;
             item.CharCount = CharCount;
             item.Hash = Hash;
+            item.Note = Note;
             return item;
         }
     }

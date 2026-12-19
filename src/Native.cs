@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace ClipboardWin
@@ -7,12 +9,19 @@ namespace ClipboardWin
     {
         public const int WM_CLIPBOARDUPDATE = 0x031D;
         public const int WM_HOTKEY = 0x0312;
+        public const int WM_SETTINGCHANGE = 0x001A;
+        public const int WM_DISPLAYCHANGE = 0x007E;
 
         public const uint MOD_ALT = 0x0001;
         public const uint MOD_CONTROL = 0x0002;
         public const uint MOD_SHIFT = 0x0004;
         public const uint MOD_WIN = 0x0008;
         public const uint MOD_NOREPEAT = 0x4000;
+
+        public const uint CF_DIB = 8;
+        public const uint CF_UNICODETEXT = 13;
+        public const uint CF_HDROP = 15;
+        private const uint GMEM_MOVEABLE = 0x0002;
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool AddClipboardFormatListener(IntPtr hwnd);
@@ -34,6 +43,144 @@ namespace ClipboardWin
 
         [DllImport("user32.dll")]
         public static extern uint GetClipboardSequenceNumber();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool OpenClipboard(IntPtr hWndNewOwner);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool CloseClipboard();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool EmptyClipboard();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern uint RegisterClipboardFormat(string lpszFormat);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetOpenClipboardWindow();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GlobalLock(IntPtr hMem);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GlobalUnlock(IntPtr hMem);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GlobalFree(IntPtr hMem);
+
+        public static string DescribeClipboardOwner()
+        {
+            try
+            {
+                IntPtr holder = GetOpenClipboardWindow();
+                if (holder == IntPtr.Zero) return "";
+                uint pid;
+                GetWindowThreadProcessId(holder, out pid);
+                if (pid == 0) return "";
+                try
+                {
+                    using (Process p = Process.GetProcessById((int)pid))
+                    {
+                        return p.ProcessName + " (PID " + pid + ")";
+                    }
+                }
+                catch
+                {
+                    return "PID " + pid;
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        public static bool WriteClipboardFormats(IntPtr ownerHwnd, List<KeyValuePair<uint, byte[]>> formats, out string errorDetail)
+        {
+            errorDetail = "";
+            if (formats == null || formats.Count == 0)
+            {
+                errorDetail = "没有可写入的内容";
+                return false;
+            }
+
+            if (!OpenClipboard(ownerHwnd))
+            {
+                int winErr = Marshal.GetLastWin32Error();
+                string holder = DescribeClipboardOwner();
+                errorDetail = string.IsNullOrEmpty(holder)
+                    ? ("OpenClipboard 失败 (Win32=" + winErr + ")")
+                    : ("剪贴板正被 " + holder + " 占用");
+                return false;
+            }
+
+            try
+            {
+                if (!EmptyClipboard())
+                {
+                    int winErr = Marshal.GetLastWin32Error();
+                    errorDetail = "EmptyClipboard 失败 (Win32=" + winErr + ")";
+                    return false;
+                }
+
+                int written = 0;
+                string lastSetErr = "";
+                foreach (KeyValuePair<uint, byte[]> entry in formats)
+                {
+                    if (entry.Key == 0 || entry.Value == null || entry.Value.Length == 0) continue;
+
+                    IntPtr hMem = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)entry.Value.Length);
+                    if (hMem == IntPtr.Zero)
+                    {
+                        lastSetErr = "GlobalAlloc 失败";
+                        continue;
+                    }
+
+                    IntPtr ptr = GlobalLock(hMem);
+                    if (ptr == IntPtr.Zero)
+                    {
+                        GlobalFree(hMem);
+                        lastSetErr = "GlobalLock 失败";
+                        continue;
+                    }
+
+                    try
+                    {
+                        Marshal.Copy(entry.Value, 0, ptr, entry.Value.Length);
+                    }
+                    finally
+                    {
+                        GlobalUnlock(hMem);
+                    }
+
+                    IntPtr res = SetClipboardData(entry.Key, hMem);
+                    if (res == IntPtr.Zero)
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        GlobalFree(hMem);
+                        lastSetErr = "SetClipboardData(" + entry.Key + ") 失败 (Win32=" + err + ")";
+                    }
+                    else
+                    {
+                        written++;
+                    }
+                }
+
+                if (written > 0) return true;
+                errorDetail = string.IsNullOrEmpty(lastSetErr) ? "写入剪贴板失败" : lastSetErr;
+                return false;
+            }
+            finally
+            {
+                CloseClipboard();
+            }
+        }
 
         [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -87,12 +234,87 @@ namespace ClipboardWin
         [DllImport("user32.dll")]
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("gdi32.dll")]
+        private static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MONITORINFO
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
+
+        private const uint MONITOR_DEFAULTTONEAREST = 2;
+
+        public static bool GetCursorMonitorBounds(out RECT monitorRect, out RECT workRect)
+        {
+            monitorRect = new RECT();
+            workRect = new RECT();
+            try
+            {
+                POINT pt;
+                if (!GetCursorPos(out pt)) return false;
+                IntPtr hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                if (hMon == IntPtr.Zero) return false;
+                MONITORINFO info = new MONITORINFO();
+                info.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+                if (!GetMonitorInfo(hMon, ref info)) return false;
+                monitorRect = info.rcMonitor;
+                workRect = info.rcWork;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static double GetSystemDpiScale()
+        {
+            IntPtr hdc = IntPtr.Zero;
+            try
+            {
+                hdc = GetDC(IntPtr.Zero);
+                if (hdc != IntPtr.Zero)
+                {
+                    int dpiX = GetDeviceCaps(hdc, 88);
+                    if (dpiX > 0) return dpiX / 96.0;
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                if (hdc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdc);
+            }
+            return 1.0;
+        }
+
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
         private const uint SWP_NOSIZE = 0x0001;
         private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_SHOWWINDOW = 0x0040;
 
         public static void BringTopmost(IntPtr hwnd)
@@ -100,7 +322,21 @@ namespace ClipboardWin
             if (hwnd == IntPtr.Zero) return;
             try
             {
-                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            catch
+            {
+            }
+        }
+
+        public static void SetWindowBoundsTopmost(IntPtr hwnd, int x, int y, int width, int height, bool noActivate)
+        {
+            if (hwnd == IntPtr.Zero || width <= 0 || height <= 0) return;
+            try
+            {
+                uint flags = SWP_SHOWWINDOW;
+                if (noActivate) flags |= SWP_NOACTIVATE;
+                SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, flags);
             }
             catch
             {
@@ -112,7 +348,10 @@ namespace ClipboardWin
             if (hwnd == IntPtr.Zero) return;
             try
             {
-                ShowWindow(hwnd, 9);
+                // Avoid SW_RESTORE on a non-minimized window: Windows applies
+                // workspace-offset WINDOWPLACEMENT coordinates, which shifts
+                // full-width panels right of left-side AppBars / sidebars.
+                if (IsIconic(hwnd)) ShowWindow(hwnd, 9);
                 if (GetForegroundWindow() == hwnd) return;
 
                 IntPtr foreground = GetForegroundWindow();
